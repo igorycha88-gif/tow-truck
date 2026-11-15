@@ -32,7 +32,9 @@ export function Services() {
         >
           {services.map((service) => {
             const landing = catalogServiceToLanding[service.slug];
-            const href = landing ? `/${landing}` : `/?service=${service.slug}#order`;
+            // Без посадочной — на форму заказа якорем; query-параметры service
+            // запрещены (EV-T8 + ЧТЗ_301_редирект_параметра_service, TASK-FRT-01).
+            const href = landing ? `/${landing}` : '/#order';
             return (
               <li key={service.slug}>
                 <Link href={href} data-service={service.slug} className="group block h-full" aria-label={service.title}>
