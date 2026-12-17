@@ -13,7 +13,8 @@ import { logger } from '@/lib/logger';
 // referrer+UTM); leave: обновление dwellMs по viewId (идемпотентно).
 // Старый payload {page, referrer?} валиден как enter без новых полей.
 // Гео по IP — GeoLite2 (ЧТЗ §2.3). Валидация (Zod) → rate-limit (Redis) →
-// metricsService (Prisma). Статусы: 201 / 400 / 429 / 500.
+// metricsService (Prisma). Статусы: 201 / 200 (leave и повторный enter
+// с тем же viewId — идемпотентность, ADR-017) / 400 / 429 / 500.
 // Fire-and-forget: клиент не ждёт ответа (см. VisitTracker).
 
 export async function POST(req: NextRequest) {
@@ -71,7 +72,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true }, { status: 200 });
     }
 
-    const visit = await metricsService.createVisit({
+    const result = await metricsService.createVisit({
       page: data.page,
       from: data.from,
       referrer: data.referrer,
@@ -86,6 +87,21 @@ export async function POST(req: NextRequest) {
       userAgent: req.headers.get('user-agent'),
       city: lookupCity(ip),
     });
+
+    // Идемпотентный повтор (ADR-017): enter с уже записанным viewId → 200 {ok:true}.
+    // id/createdAt первого посетителя не отдаём; данные первого события не меняем.
+    if (result.outcome === 'duplicate') {
+      logger.info('API response 200', {
+        method: 'POST',
+        path: '/api/visit',
+        status: 200,
+        duration: Date.now() - startTime,
+        type: 'enter',
+        duplicate: true,
+      });
+      return NextResponse.json({ ok: true }, { status: 200 });
+    }
+    const visit = result.visit;
 
     logger.info('API response 201', {
       method: 'POST',

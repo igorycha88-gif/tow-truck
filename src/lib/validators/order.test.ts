@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { orderSchema } from '@/lib/validators/order';
+import { orderSchema, type OrderSchemaInput } from '@/lib/validators/order';
 
 describe('orderSchema', () => {
   const valid = {
@@ -28,6 +28,44 @@ describe('orderSchema', () => {
   it('пустая строка addressTo превращается в undefined (edge case)', () => {
     const res = orderSchema.parse({ ...valid, addressTo: '   ' });
     expect(res.addressTo).toBeUndefined();
+  });
+
+  it('тип: addressTo — НЕобязательный ключ объекта (регрессия zod 4)', () => {
+    // Проверяется на этапе `tsc`: объект без addressTo должен быть присваиваем
+    // типу вывода схемы. Если `.optional()` снова окажется до `.transform()`,
+    // ключ станет обязательным и tsc (а с ним next build) упадёт на этой строке.
+    const value: OrderSchemaInput = {
+      name: 'Иван',
+      phone: '+79991234567',
+      addressFrom: 'МКАД 50 км',
+      serviceType: 'light_vehicle',
+      consent: true,
+    };
+    expect(value.addressTo).toBeUndefined();
+    const parsed = orderSchema.parse(value);
+    expect(parsed).toEqual({ ...value, addressTo: undefined });
+  });
+
+  // Проектные сообщения попадают в тело 400-ответа API (details[].message) —
+  // формулировки обязаны сохраняться при смене версии zod.
+  it('сохраняет проектные сообщения валидации (контракт 400-ответа)', () => {
+    const cases: Array<[Partial<typeof valid>, RegExp]> = [
+      [{ phone: '12345' }, /неверный формат российского номера/i],
+      [{ serviceType: 'unknown' as unknown as 'light_vehicle' }, /выберите тип услуги/i],
+      [{ consent: false as unknown as true }, /согласие на обработку персональных данных/i],
+      [{ addressTo: 'а'.repeat(201) }, /слишком длинный адрес/i],
+      [{ name: 'И' }, /минимум 2 символа/i],
+    ];
+    for (const [patch, expected] of cases) {
+      const r = orderSchema.safeParse({ ...valid, ...patch });
+      expect(r.success, `ожидалась ошибка для ${JSON.stringify(patch)}`).toBe(false);
+      if (!r.success) {
+        expect(
+          r.error.issues.some((i) => expected.test(i.message)),
+          `сообщение ${expected} для ${JSON.stringify(patch)}`,
+        ).toBe(true);
+      }
+    }
   });
 
   it('отвергает короткое имя', () => {

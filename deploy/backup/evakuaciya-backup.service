@@ -1,0 +1,18 @@
+[Unit]
+Description=Evakuaciya PostgreSQL backup (dump, checks, rotation, encrypted offsite copy)
+Documentation=file:///root/tow-truck/deploy/backup/README.md
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+# Параметры — в /etc/evakuaciya-backup.env (см. README); отсутствующий файл = значения
+# по умолчанию, при этом внешняя копия считается заблокированной (код выхода 3).
+EnvironmentFile=-/etc/evakuaciya-backup.env
+ExecStart=/root/tow-truck/deploy/backup/backup-db.sh
+# Дамп — фоновая работа: не мешает сайту.
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# Зависший pg_dump не должен держать задание вечно.
+TimeoutStartSec=1800

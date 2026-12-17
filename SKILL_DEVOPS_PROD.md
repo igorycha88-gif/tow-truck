@@ -25,7 +25,7 @@
 2. **BLUE-GREEN** — новый контейнер на GREEN_PORT=3003. Healthcheck → nginx switch →
    стоп старого. Провал healthcheck → старый продолжает работать.
 3. **ВЕРИФИКАЦИЯ КАЖДОГО ШАГА** — build/start/nginx/smoke. Провал → СТОП + ОТКАТ.
-4. **АВТОМАТИЧЕСКИЙ ОТКАТ** — nginx→BLUE, стоп GREEN, возврат образа, верификация,
+4. **АВТОМАТИЧЕСКИЙ ОТКАТ** — возврат образа, health, nginx→BLUE, верификация, стоп GREEN,
    Telegram. Без подтверждения пользователя.
 5. **ПОЛНАЯ ПЕРЕСБОРКА ОБРАЗА** — образ неделим. nginx/Redis/PostgreSQL НЕ пересобираются.
 6. **АУДИТ** — лог деплоя (timestamp, образ, SHA, результат, длительность). Логи в
@@ -47,7 +47,7 @@
 | GREEN_PORT | `3003` |
 | CONTAINER | `tow-truck-app` |
 | CONTAINER_GREEN | `tow-truck-app-green` |
-| NGINX_UPSTREAM | `/etc/nginx/conf.d/tow-truck-upstream.conf` |
+| NGINX_UPSTREAM | `/etc/nginx/conf.d/evakuaciya-upstream.conf` |
 | DEPLOY_LOG_DIR | `/var/log/tow-truck-deploy` |
 
 ---
@@ -89,9 +89,8 @@
 
 ### 💾 Backup
 ```bash
-ssh root@VPS "docker exec tow-truck-db pg_dump -U postgres tow_truck \
-  | gzip > ${PROJECT_DIR}/backups/db_$(date +%Y%m%d_%H%M%S).sql.gz"
-ssh root@VPS "cp /etc/nginx/conf.d/tow-truck-upstream.conf ${PROJECT_DIR}/backups/nginx-$(...).conf"
+ssh root@VPS "cd '${PROJECT_DIR}' && bash deploy/backup/backup-db.sh && bash deploy/backup/backup-db.sh --check"
+ssh root@VPS "cp /etc/nginx/conf.d/evakuaciya-upstream.conf ${PROJECT_DIR}/backups/nginx-$(date +%Y%m%d_%H%M%S).conf"
 ```
 
 ### 🏗️ Build
@@ -101,33 +100,8 @@ ssh root@VPS "cp /etc/nginx/conf.d/tow-truck-upstream.conf ${PROJECT_DIR}/backup
 
 ### 🚀 Deploy (Blue-Green)
 ```bash
-# 1. cleanup старого green
-ssh root@VPS "docker rm -f tow-truck-app-green 2>/dev/null || true"
-
-# 2. GREEN на 3003 (BLUE на 3001 ПРОДОЛЖАЕТ работать)
-ssh root@VPS "docker run -d --name tow-truck-app-green --network host --restart no \
-  --env-file ${PROJECT_DIR}/.env -e PORT=3003 -e NODE_ENV=production ${IMAGE}"
-
-# 3. healthcheck GREEN (макс 120 сек)
-for i in $(seq 1 24); do
-  sleep 5
-  curl -sf --max-time 3 "http://127.0.0.1:3003/api/health" | grep -q '"status"' && break
-  docker ps | grep -q tow-truck-app-green || { echo "GREEN died"; break; }
-done
-
-# 4. nginx → GREEN
-ssh root@VPS "cat > /etc/nginx/conf.d/tow-truck-upstream.conf <<EOF
-upstream app { server 127.0.0.1:3003; keepalive 32; }
-EOF
-nginx -t && nginx -s reload"
-
-# 5. smoke tests через nginx (/, /api/health, /kontakt, POST /api/orders валидация)
-
-# 6. стоп BLUE + новый prod на 3001 + nginx → 3001 + rm green
-ssh root@VPS "docker stop tow-truck-app && docker rm tow-truck-app"
-ssh root@VPS "docker run -d --name tow-truck-app --network host --restart unless-stopped \
-  --env-file ${PROJECT_DIR}/.env -e PORT=3001 -e NODE_ENV=production ${IMAGE}"
-ssh root@VPS "docker rm -f tow-truck-app-green"
+# Один исполнитель: фиксация ID, дамп, health, nginx и smoke обеих сторон.
+ssh root@VPS "cd '${PROJECT_DIR}' && EXPECTED_VERSION='${NEW_VERSION:?}' bash deploy/blue-green-deploy.sh '${IMAGE:?}'"
 ```
 
 ### ✅ Verify
@@ -142,7 +116,7 @@ ssh root@VPS "docker rm -f tow-truck-app-green"
   форма заявки (+пришло ли в Telegram), карта, SEO, мобильная
 
 ### 📋 Finalize
-- `docker image prune -f`
+- `bash deploy/cleanup-images.sh --keep 10` (dry-run; `--apply` только при разрешённой очистке)
 - cleanup бэкапов > 7 дней, логов > 30 дней
 - Telegram: «✅ Деплой успешен v<X>»
 - Deployment Report
@@ -155,11 +129,15 @@ ssh root@VPS "docker rm -f tow-truck-app-green"
 ## Откат (Rollback)
 
 ### Автоматический (при провале critical шага)
-1. nginx → BLUE (127.0.0.1:3001)
-2. `docker rm -f tow-truck-app-green`
-3. Если BLUE упал → запустить `${PREVIOUS_IMAGE}` на 3001
-4. Верификация: healthcheck + HTTP
-5. Telegram: «🔄 Откат выполнен»
+1. Сверить ID BLUE с предыдущим образом.
+2. Перед заменой BLUE подтвердить GREEN через nginx.
+3. Если BLUE упал или ID другой → скрипт сам запускает ПРЕЖНИЙ образ (по неизменяемому ID, тег
+   `tow-truck-app:rollback`) на 3001, ждёт health и только потом ведёт nginx к BLUE.
+   Вручную — только `tow-truck-app:rollback`; тег `:latest` уже указывает на новую версию.
+4. Если вернуть прежний образ не удалось → nginx остаётся на GREEN (последняя
+   работоспособная сторона), переключения останавливаются — не переключать на мёртвый порт
+5. Верификация после возврата: /api/health → 200, status=ok, db=up, redis=up, port=3001
+6. Только после сверки версии, порта и страниц через nginx удалить GREEN и сообщить об откате.
 
 ### Восстановление БД (только при повреждении, с подтверждением)
 ```bash

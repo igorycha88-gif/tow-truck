@@ -30,7 +30,9 @@
 ├── tests/                   # E2E-тесты (Playwright) (см. §8)
 ├── deploy/                  # Скрипты и nginx-конфиги деплоя (см. §9)
 ├── .github/workflows/       # CI/CD: GitHub Actions (см. §10)
-├── public/                  # Статика (пока только .gitkeep) (см. §11)
+├── scripts/                    # Скрипты сопровождения: check-first-load-budget.mjs,
+│                               #   generate-favicon.mjs, check-prod-logs.mjs (+ lib/log-classifier.mjs)
+├── public/                      # Статика: favicon.ico (генерируется) (см. §11)
 ├── требования/              # ЧТЗ (бизнес-требования) (см. §3)
 ├── node_modules/            # Зависимости (не коммитить)
 ├── coverage/                # Отчёты покрытия Vitest (генерируется)
@@ -141,6 +143,10 @@
 | Антиспам (rate-limit) | `src/lib/rate-limit.ts` |
 | Подключение к БД / Redis | `src/lib/prisma.ts`, `src/lib/redis.ts` |
 | Логирование | `src/lib/logger.ts` |
+| Порт экземпляра в `/api/health` (сверка upstream при деплое) | `src/lib/instance-port.ts` (ADR-017) |
+| Проверка журналов прода после деплоя (вместо `grep error`) | `scripts/check-prod-logs.mjs` + `scripts/lib/log-classifier.mjs` |
+| Ежедневный бэкап БД | `deploy/backup/` |
+| Локальные стенды инфраструктурных скриптов | `deploy/stand/` |
 | SEO: метаданные / schema.org | `src/lib/seo/metadata.ts`, `src/lib/seo/json-ld.ts` |
 | SEO: канонические URL (Punycode) | `src/lib/seo/url.ts` (`absoluteUrl()`, ADR-015) |
 | SEO: ссылки главной/подвала | `src/config/seo-links.ts` (ADR-015) |
@@ -214,6 +220,7 @@ src/
 │   ├── redis.ts                 # ioredis-клиент (кэш, rate-limit)
 │   ├── rate-limit.ts            # Rate-limit публичного API (Redis)
 │   ├── telegram.ts              # Telegraf: отправка заявок в Telegram
+│   ├── instance-port.ts        # Порт экземпляра из PORT (для /api/health; Blue-Green сверяет upstream)
 │   ├── utils.ts                 # cn(), форматирование телефона/цены, getClientIp
 │   ├── version.ts               # Версия приложения (для healthcheck/деплоя)
 │   ├── seo/
@@ -284,12 +291,28 @@ deploy/
 ├── docker-entrypoint.sh         # Entrypoint контейнера (миграции, запуск Next)
 ├── blue-green-deploy.sh         # Скрипт Blue-Green деплоя (prod)
 ├── README.md                    # Инструкция по деплою
-└── nginx/
+├── nginx/
     ├── evakuaciya-upstream.conf #   upstream-блоки (blue:3001 / green:3003)
     ├── evakuaciya-map.conf      #   server/location map
     ├── evakuaciya-online.conf   #   домен/SSL/проксирование
     ├── setup-ssl.sh             #   выпуск SSL (Let's Encrypt)
-    └── README.md                #   инструкция по nginx
+    ├── README.md                #   инструкция по nginx
+├── cleanup-images.sh            # Очистка старых образов (dry-run по умолчанию, защищает :rollback)
+├── backup/                      # Ежедневный бэкап PostgreSQL (TASK-INF-002, ADR-017):
+│   ├── backup-db.sh             #   дамп+контроль+ротация+шифрованная внешняя копия, --check, --drill
+│   ├── evakuaciya-backup.{service,timer}  #   systemd: 03:00 МСК
+│   └── README.md                #   установка, учебное восстановление
+├── ssh/                         # SSH только по ключам (TASK-INF-003, ADR-017):
+│   ├── 00-evakuaciya-hardening.conf       #   drop-in sshd_config.d
+│   ├── apply-hardening.sh       #   --check / --apply (автооткат) / --confirm / --self-test
+│   ├── fail2ban-evakuaciya.local #   jail sshd
+│   └── README.md
+└── stand/                       # Локальные стенды для проверки скриптов без прода (README.md):
+    ├── blue-green-stand.sh      #   аварийные сценарии деплоя (откат по ID, простои)
+    ├── nginx-grafana-stand.sh   #   location /grafana/ (Basic nginx ≠ сессия Grafana, WebSocket)
+    ├── prometheus-stand.sh      #   локальный сбор метрик (без отбрасывания семплов)
+    ├── metrics-sql.sh           #   SQL → Next.js → Prometheus, 3/1/0 кликов
+    └── backup-restore-check.sh  #   бэкап → восстановление в изолированную БД → сверка строк
 ```
 
 ---
@@ -309,7 +332,10 @@ deploy/
 
 ```
 public/
-└── .gitkeep             # Папка пока пуста (статика генерируется/кладётся по мере надобности)
+├── favicon.ico          # /favicon.ico для краулеров и встроенных браузеров; генерируется
+│                       #   `node scripts/generate-favicon.mjs` из дизайна src/app/icon.tsx
+│                       #   (`--check` сверяет); PNG 32×32 совпадает с /icon побайтово
+└── .gitkeep
 ```
 
 ---

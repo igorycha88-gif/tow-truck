@@ -85,12 +85,23 @@ deploy-джоба (только если `ENABLE_PROD_DEPLOY=true` и задан
 тег образа (по умолчанию `latest`). Работает независимо от дефолтной ветки.
 
 Что делает `deploy/blue-green-deploy.sh`:
-1. Бэкап БД (`pg_dump` через `tow-truck-db`) → `backups/db_*.sql.gz`.
-2. `docker pull` нового образа.
+1. Проверяет исходный BLUE и nginx (требуется python3), затем обязательный
+   `pg_dump` через `tow-truck-db` → `backups/db_*.sql.gz`. Ошибка останавливает выпуск.
+2. `docker pull` нового образа и фиксация ID для обеих сторон. Версия сверяется
+   с package.json образа и, если задана, `EXPECTED_VERSION`. При первом обновлении
+   с образа без поля port версия должна измениться.
 3. GREEN-контейнер на `:3003` (BLUE на `:3001` продолжает работать).
-4. Healthcheck GREEN (макс 120с). **Провал → авто-откат** (nginx→BLUE, rm GREEN).
-5. nginx upstream `app` → `127.0.0.1:3003`, smoke-тесты (`/`, `/api/health`).
-6. Стоп BLUE → новый prod на `:3001` → nginx → `:3001` → cleanup GREEN.
+   Предыдущий образ фиксируется **по ID** и помечается тегом `tow-truck-app:rollback`.
+4. Healthcheck GREEN (макс 120с): HTTP 200 + `status=ok` + `db=up` + `redis=up` + свой
+   `port` + Docker `healthy`. **Провал → авто-откат** (BLUE не тронут, rm GREEN).
+5. nginx upstream `app` → `127.0.0.1:3003`, smoke через настоящий HTTPS-vhost
+   (`/`, `/politika`, `/evakuator-legkovyh`, `/api/health`) со сверкой upstream по полю `port`.
+6. Стоп BLUE → новый prod на `:3001` → health → nginx → `:3001` → smoke → cleanup GREEN.
+   Если новый BLUE не поднялся: возврат прежнего образа по ID (трафик всё это время
+   обслуживает GREEN); если и это не удалось — трафик остаётся на GREEN.
+
+Локальная проверка скрипта перед выпуском — стенд аварийных сценариев:
+`bash deploy/stand/blue-green-stand.sh` (см. `deploy/stand/README.md`).
 
 ---
 
@@ -128,6 +139,18 @@ gunzip -c /root/tow-truck/backups/db_YYYYMMDD_HHMMSS.sql.gz \
 ```
 
 ---
+
+## 💾 Регулярный бэкап БД
+
+Ежедневный дамп с контролем, ротацией и шифрованной копией вне VPS:
+`deploy/backup/` (`backup-db.sh`, systemd timer 03:00 МСК, инструкция и учебное
+восстановление — `deploy/backup/README.md`). Преддеплойный дамп в `backups/` остаётся.
+
+## 🧪 Локальные стенды
+
+`deploy/stand/` — проверки скриптов деплоя, nginx, Prometheus и бэкапа без прода
+(`deploy/stand/README.md`): `blue-green-stand.sh`, `nginx-grafana-stand.sh`,
+`prometheus-stand.sh`, `backup-restore-check.sh`.
 
 ## 📋 Журналы
 

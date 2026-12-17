@@ -302,6 +302,9 @@ export function ServicePage({ page }: { page: ServicePageConfig }) {
                 <li key={rel.slug}>
                   <Link
                     href={`/${rel.slug}`}
+                    // TASK-FRT-001: до 16 карточек входят в зону видимости пачкой —
+                    // prefetch-всплеск превышал nginx site_limit (429). Ссылки в HTML остаются.
+                    prefetch={false}
                     data-service={rel.slug}
                     className="group block h-full rounded-xl border border-border bg-card p-5 transition-shadow hover:shadow-md"
                   >

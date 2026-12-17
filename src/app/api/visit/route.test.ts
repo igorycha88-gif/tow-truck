@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
-const { visitCreate, visitUpdateMany, rateLimitFn } = vi.hoisted(() => ({
+const { visitCreate, visitFindUnique, visitUpdateMany, rateLimitFn } = vi.hoisted(() => ({
   visitCreate: vi.fn(),
+  visitFindUnique: vi.fn(),
   visitUpdateMany: vi.fn(),
   rateLimitFn: vi.fn(),
 }));
@@ -11,6 +12,7 @@ vi.mock('@/lib/prisma', () => ({
   prisma: {
     visit: {
       create: visitCreate,
+      findUnique: visitFindUnique,
       updateMany: visitUpdateMany,
       count: vi.fn(),
       findMany: vi.fn(),
@@ -65,6 +67,7 @@ describe('POST /api/visit', () => {
     rateLimitFn.mockReset();
     rateLimitFn.mockResolvedValue({ ok: true, remaining: 119, resetSec: 3600 });
     visitCreate.mockReset();
+    visitFindUnique.mockReset();
     visitUpdateMany.mockReset();
     visitUpdateMany.mockResolvedValue({ count: 1 });
     lookupCityMock.mockReset();
@@ -291,6 +294,108 @@ describe('POST /api/visit', () => {
       expect.objectContaining({
         data: expect.objectContaining({ device: 'desktop' }),
       }),
+    );
+  });
+
+  // ── Идемпотентность (ADR-017, TASK-BCK-003) ───────────────────────────
+
+  /** Ошибка с формой Prisma P2002 (unique constraint). */
+  function p2002(target?: string[]) {
+    return Object.assign(new Error('Invalid `prisma.visit.create()` invocation'), {
+      name: 'PrismaClientKnownRequestError',
+      code: 'P2002',
+      meta: target === undefined ? undefined : { target },
+    });
+  }
+
+  it('идемпотентность: повторный enter с тем же viewId → 200 {ok:true} без id (happy path)', async () => {
+    visitCreate.mockRejectedValue(p2002(['viewId']));
+
+    const res = await postVisit(makeRequest({ type: 'enter', page: 'home', viewId: 'view-abcdef01' }));
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    // Данные первого посетителя (id, createdAt) наружу не отдаются.
+    expect(body).toEqual({ ok: true });
+    expect(Object.keys(body)).toEqual(['ok']);
+    expect(loggerMock.error).not.toHaveBeenCalled();
+    expect(loggerMock.info).toHaveBeenCalledWith(
+      'API response 200',
+      expect.objectContaining({ path: '/api/visit', status: 200, type: 'enter', duplicate: true }),
+    );
+  });
+
+  it('идемпотентность: P2002 без имени поля, строка существует → 200 (подтверждение чтением)', async () => {
+    visitCreate.mockRejectedValue(p2002(undefined));
+    visitFindUnique.mockResolvedValue({ id: 'existing-id' });
+
+    const res = await postVisit(makeRequest({ type: 'enter', page: 'home', viewId: 'view-abcdef01' }));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(visitFindUnique).toHaveBeenCalledWith({
+      where: { viewId: 'view-abcdef01' },
+      select: { id: true },
+    });
+  });
+
+  it('идемпотентность: конфликт по другому полю → 500, а не 200 (error case)', async () => {
+    visitCreate.mockRejectedValue(p2002(['id']));
+
+    const res = await postVisit(makeRequest({ type: 'enter', page: 'home', viewId: 'view-abcdef01' }));
+
+    expect(res.status).toBe(500);
+    expect((await res.json()).error).toBe('INTERNAL_ERROR');
+    expect(visitFindUnique).not.toHaveBeenCalled();
+    expect(loggerMock.error).toHaveBeenCalledWith(
+      'API response 500',
+      expect.objectContaining({ path: '/api/visit', status: 500 }),
+    );
+  });
+
+  it('гонка: 10 одновременных enter с одним viewId → 1×201 и 9×200', async () => {
+    let attempts = 0;
+    visitCreate.mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          attempts += 1;
+          const mine = attempts;
+          setTimeout(() => {
+            if (mine === 1) resolve({ id: 'vis-winner', createdAt: new Date().toISOString() });
+            else reject(p2002(['viewId']));
+          }, 5);
+        }),
+    );
+
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        postVisit(makeRequest({ type: 'enter', page: 'home', viewId: 'view-abcdef01' })),
+      ),
+    );
+
+    const statuses = responses.map((r) => r.status).sort();
+    expect(statuses.filter((s) => s === 201)).toHaveLength(1);
+    expect(statuses.filter((s) => s === 200)).toHaveLength(9);
+    expect(visitCreate).toHaveBeenCalledTimes(10);
+    for (const r of responses.filter((x) => x.status === 200)) {
+      expect(await r.json()).toEqual({ ok: true });
+    }
+    expect(loggerMock.error).not.toHaveBeenCalled();
+  });
+
+  it('старый формат без viewId: два enter → 201 и 201, две записи (без дедупликации)', async () => {
+    visitCreate.mockResolvedValue({ id: 'vis-legacy', createdAt: new Date().toISOString() });
+
+    const [a, b] = await Promise.all([
+      postVisit(makeRequest({ page: 'home' })),
+      postVisit(makeRequest({ page: 'home' })),
+    ]);
+
+    expect(a.status).toBe(201);
+    expect(b.status).toBe(201);
+    expect(visitCreate).toHaveBeenCalledTimes(2);
+    expect(visitCreate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ viewId: null }) }),
     );
   });
 });

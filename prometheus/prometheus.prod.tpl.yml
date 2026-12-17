@@ -24,3 +24,13 @@ scrape_configs:
       credentials: __MONITORING_KEY__
     static_configs:
       - targets: ['127.0.0.1:3001']
+    # ADR-017, TASK-INF-005: событийная метрика отдаёт клики с ЯВНЫМИ таймстампами и
+    # повторяет их каждый опрос в течение 24 ч. Prometheus принимает каждый семпл один
+    # раз, повторы отбрасывает («too old», «different value but same timestamp») и пишет
+    # по 2 warn за опрос. Точные времена кликов — в PostgreSQL (ClickEvent), агрегаты
+    # (business_phone_clicks_12h и др.) остаются. Выдача /metrics/tracking не меняется:
+    # внешний централизованный сборчик получает метрику как раньше.
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: business_phone_clicks_event
+        action: drop

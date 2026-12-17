@@ -29,7 +29,7 @@
  *   GREEN_PORT      = 3003
  *   CONTAINER       = tow-truck-app
  *   CONTAINER_GREEN = tow-truck-app-green
- *   NGINX_UPSTREAM  = /etc/nginx/conf.d/tow-truck-upstream.conf
+ *   NGINX_UPSTREAM  = /etc/nginx/conf.d/evakuaciya-upstream.conf
  *   DEPLOY_LOG_DIR  = /var/log/tow-truck-deploy
  * ────────────────────────────────────────────────────────────────────
  */
@@ -67,10 +67,10 @@ const PROD_RULES = {
   PR4_AUTO_ROLLBACK: `
     ПРАВИЛО 4: АВТОМАТИЧЕСКИЙ ОТКАТ
     При провале healthcheck или smoke tests:
-    1. Переключить nginx на предыдущий контейнер
-    2. Остановить провалившийся контейнер
-    3. Вернуть предыдущий образ (PREVIOUS_IMAGE)
-    4. Верифицировать откат
+    1. Проверить ID BLUE; при замене сначала подтвердить обслуживание через GREEN
+    2. Восстановить предыдущий образ по ID / тегу :rollback и проверить health
+    3. Переключить nginx на BLUE и подтвердить версию, порт и страницы через HTTPS
+    4. Только после подтверждения удалить GREEN, при отказе оставить резерв
     5. Уведомить через Telegram
     Откат НЕ требует подтверждения пользователя — это автоматическая защита.`,
 
@@ -164,7 +164,7 @@ const PREFLIGHT_STAGE = {
       action: `Зафиксировать для возможного отката:
         - Текущий контейнер: docker ps --format '{{.Names}} {{.Image}} {{.Status}}'
         - Текущий образ: docker inspect --format='{{.Config.Image}}' tow-truck-app
-        - Текущий nginx upstream: cat /etc/nginx/conf.d/tow-truck-upstream.conf
+        - Текущий nginx upstream: cat /etc/nginx/conf.d/evakuaciya-upstream.conf
         - Текущий commit: git rev-parse HEAD
         Сохранить в PREVIOUS_STATE.`,
       critical: true,
@@ -290,21 +290,21 @@ const BACKUP_STAGE = {
         ssh root@VPS "pg_dump -U postgres -h 127.0.0.1 tow_truck | gzip > ${PROJECT_DIR}/backups/db_$(date +%Y%m%d_%H%M%S).sql.gz"
         Альтернатива через контейнер:
         ssh root@VPS "docker exec tow-truck-db pg_dump -U postgres tow_truck | gzip > ${PROJECT_DIR}/backups/db_....sql.gz"
-        Если бэкап провалился → WARN + спросить подтверждение.`,
+        Выполнять с bash -o pipefail; при сбое остановить выпуск.`,
       critical: true,
     },
     {
       id: "BK2",
       name: "Сохранение nginx конфигурации",
-      action: `ssh root@VPS "cp /etc/nginx/conf.d/tow-truck-upstream.conf ${PROJECT_DIR}/backups/nginx-upstream-$(date +%Y%m%d_%H%M%S).conf 2>/dev/null || true"`,
-      critical: false,
+      action: `ssh root@VPS "cp /etc/nginx/conf.d/evakuaciya-upstream.conf ${PROJECT_DIR}/backups/nginx-upstream-$(date +%Y%m%d_%H%M%S).conf"`,
+      critical: true,
     },
     {
       id: "BK3",
       name: "Проверка бэкапа",
       action: `Убедиться что бэкап создан и имеет размер > 0:
         ls -la ${PROJECT_DIR}/backups/db_*.sql.gz | tail -1
-        Если файл пустой или отсутствует → WARN.`,
+        Проверить gzip -t и маркер завершения pg_dump именно нового файла. Любой сбой → СТОП.`,
       critical: true,
     },
   ],
@@ -371,13 +371,14 @@ const DEPLOY_STAGE = {
 
   BLUE_PORT: 3001,
   GREEN_PORT: 3003,
-  NGINX_UPSTREAM: "/etc/nginx/conf.d/tow-truck-upstream.conf",
+  NGINX_UPSTREAM: "/etc/nginx/conf.d/evakuaciya-upstream.conf",
 
   steps: [
     {
       id: "DP1",
       name: "Очистка старого green контейнера",
-      action: `ssh root@VPS "docker rm -f tow-truck-app-green 2>/dev/null || true"`,
+      action: `DP1–DP7 исполняет deploy/blue-green-deploy.sh. До удаления GREEN
+        подтвердить BLUE через nginx, зафиксировать ID предыдущего образа и проверить дамп.`,
       critical: false,
     },
     {
@@ -431,7 +432,7 @@ const DEPLOY_STAGE = {
     {
       id: "DP5",
       name: "Переключение nginx на GREEN",
-      action: `ssh root@VPS "cat > /etc/nginx/conf.d/tow-truck-upstream.conf <<EOF
+      action: `ssh root@VPS "cat > /etc/nginx/conf.d/evakuaciya-upstream.conf <<EOF
         upstream app {
             server 127.0.0.1:3003;
             keepalive 32;
@@ -449,7 +450,7 @@ const DEPLOY_STAGE = {
       action: `Проверить критические эндпоинты через nginx (порт 80/443):
         - GET /api/health → 200
         - GET / → 200
-        - GET /kontakt → 200
+        - GET /politika → 200 (/kontakt не существует)
         - POST /api/orders (с тестовыми данными, валидация) → 201/400
 
         Если любой FAILED → ОТКАТ (переключить nginx обратно на BLUE).`,
@@ -465,7 +466,8 @@ const DEPLOY_STAGE = {
              --env-file ${PROJECT_DIR}/.env \\
              -e PORT=3001 -e NODE_ENV=production ${IMAGE}
         3. Healthcheck нового на 3001
-        4. Переключить nginx на 3001
+        4. Переключить nginx на 3001, дождаться подтверждения порта и версии через HTTPS,
+           проверить страницы. При ошибке → откат с сохранением GREEN.
         5. docker rm -f tow-truck-app-green
         Чистое состояние: один контейнер tow-truck-app на порту 3001.`,
       critical: true,
@@ -512,9 +514,12 @@ const VERIFY_STAGE = {
     },
     {
       id: "VF5",
-      name: "Проверка логов на ошибки",
-      action: `docker logs tow-truck-app --tail=50 2>&1 | grep -iE "error|fatal|panic|NOAUTH|ECONNREFUSED"
-        Если найдены → WARN. КРИТИЧЕСКИЕ: fatal/panic/NOAUTH → рассмотреть откат.`,
+      name: "Проверка логов на ошибки (классификация)",
+      action: `ssh root@VPS "docker logs tow-truck-app --tail=2000 2>&1" | node scripts/check-prod-logs.mjs
+        Скрипт разделяет: критичное (fatal/panic/NOAUTH/ECONNREFUSED/unhandled), ошибки
+        приложения (pino level 50/60), NoFallbackError (пока конкретный 404 не
+        подтверждён по access-логу — ошибка). Грубый grep по слову «error» даёт
+        ложное WARN на каждом деплое (ADR-017, TASK-INF-008).`,
       critical: false,
     },
     {
@@ -581,7 +586,7 @@ const FULL_TESTING_STAGE = {
         }
         test_url "https://<DOMAIN>/" "200"
         test_url "https://<DOMAIN>/api/health" "200"
-        test_url "https://<DOMAIN>/kontakt" "200"
+        test_url "https://<DOMAIN>/politika" "200"
         Если FAIL > 0 → ❌ КРИТИЧЕСКАЯ ОШИБКА`,
       critical: true,
       rollback_trigger: true,
@@ -608,7 +613,7 @@ const FULL_TESTING_STAGE = {
     {
       id: "FT5",
       name: "Автотест: Время отклика (Performance)",
-      action: `Замерить: "/", "/api/health", "/kontakt".
+      action: `Замерить: "/", "/api/health", "/politika", "/evakuator-legkovyh".
         Если время ответа > 3s → ⚠️ SLOW.
         Для эвакуации скорость критична (LCP < 2.5s).`,
       critical: false,
@@ -616,9 +621,12 @@ const FULL_TESTING_STAGE = {
     {
       id: "FT6",
       name: "Автотест: Логи без ошибок после деплоя",
-      action: `docker logs tow-truck-app --since "${DEPLOY_TIME}s" 2>&1 | \\
-        grep -iE "error|fatal|panic|unhandled|ENOENT" | \\
-        grep -viE "healthcheck|favicon|robots" || echo "✅ Логи чистые"`,
+      action: `ssh root@VPS "docker logs tow-truck-app --since \${DEPLOY_TIME}s 2>&1" | \\
+        node scripts/check-prod-logs.mjs
+        Exit 0 — чисто; exit 1 — критичное или ошибки приложения (не считая рендер 404).
+        Дополнительно 5xx в nginx: ssh root@VPS "zcat -f /var/log/nginx/evakuaciya-online.access.log* | tail -n 5000" | \\
+        node scripts/check-prod-logs.mjs --access-log
+        (404/403/429 — сканеры и лимиты, учитываются отдельной строкой, не ошибка).`,
       critical: false,
     },
 
@@ -764,8 +772,8 @@ const FINALIZE_STAGE = {
     {
       id: "FN1",
       name: "Очистка старых образов",
-      action: `На VPS удалить старые образы (оставить 10 последних):
-        docker image prune -f`,
+      action: `На VPS проверить список образов приложения: bash deploy/cleanup-images.sh --keep 10
+        Только при разрешении очистки повторить с --apply.`,
       critical: false,
     },
     {
@@ -850,28 +858,30 @@ const ROLLBACK_STAGE = {
   steps: [
     {
       id: "RB1",
-      name: "Переключение nginx на BLUE",
-      action: `cat > /etc/nginx/conf.d/tow-truck-upstream.conf <<EOF
-        upstream app { server 127.0.0.1:3001; keepalive 32; }
-        EOF
-        nginx -t && nginx -s reload
-        Момент возврата трафика к старой версии.`,
+      name: "Сверка ID и здоровья BLUE",
+      action: `Не удалять GREEN. Сравнить ID BLUE с предыдущим, проверить health.`,
       critical: true,
     },
     {
       id: "RB2",
-      name: "Остановка GREEN контейнера",
-      action: `docker rm -f tow-truck-app-green 2>/dev/null || true`,
+      name: "Защита работающей стороны",
+      action: `Если требуется замена BLUE, сначала подтвердить GREEN через nginx.
+        При невозможности подтвердить резерв остановить переключения.`,
       critical: true,
     },
     {
       id: "RB3",
-      name: "Восстановление предыдущего контейнера (если BLUE упал)",
-      action: `Если tow-truck-app не работает:
+      name: "Восстановление прежнего BLUE при отказе или несовпадении ID",
+      action: `Скрипт деплоя делает это сам (ADR-017): предыдущий образ зафиксирован ДО pull
+        по неизменяемому ID и помечен тегом tow-truck-app:rollback. Вручную — только этим
+        тегом, НИКОГДА тегом :latest (он уже указывает на новую версию):
         docker run -d --name tow-truck-app --network host --restart unless-stopped \\
           --env-file ${PROJECT_DIR}/.env \\
-          -e PORT=3001 -e NODE_ENV=production ${PREVIOUS_IMAGE}
-        Ждать healthcheck на 3001 (макс 90 сек). Переключить nginx на 3001.`,
+          -e PORT=3001 -e NODE_ENV=production tow-truck-app:rollback
+        Ждать /api/health: HTTP 200, status=ok, db=up, redis=up, port=3001, Docker healthy
+        (макс 120 сек). Только после этого переключить nginx на 3001. Если BLUE не
+        поднимается — трафик остаётся на GREEN, переключения остановлены.
+        Удалить GREEN только после подтверждения прежней версии и порта через nginx и smoke.`,
       critical: true,
     },
     {
@@ -951,7 +961,7 @@ const POSTDEPLOY_WATCH = {
 const PROD_PIPELINE_TRANSITIONS = {
   "Pre-Flight → Versioning": { condition: "Все critical проверки пройдены", action: "АВТОМАТИЧЕСКИ продолжить", on_failure: "Вывести причину и СТОП" },
   "Versioning → Backup": { condition: "Версия bumped, git tag создан", action: "АВТОМАТИЧЕСКИ продолжить", on_failure: "СТОП" },
-  "Backup → Build": { condition: "Бэкап БД создан успешно", action: "АВТОМАТИЧЕСКИ продолжить", on_failure: "WARN + спросить подтверждение" },
+  "Backup → Build": { condition: "Бэкап БД создан и проверен", action: "АВТОМАТИЧЕСКИ продолжить", on_failure: "СТОП" },
   "Build → Deploy": { condition: "CI passed + образ существует на VPS", action: "АВТОМАТИЧЕСКИ продолжить", on_failure: "СТОП — образ недоступен" },
   "Deploy → Verify": { condition: "GREEN healthcheck + smoke tests passed", action: "АВТОМАТИЧЕСКИ продолжить", on_failure: "АВТОМАТИЧЕСКИЙ ОТКАТ → Rollback" },
   "Verify → Full Testing": { condition: "Все critical верификации пройдены (GO)", action: "АВТОМАТИЧЕСКИ продолжить", on_failure: "АВТОМАТИЧЕСКИЙ ОТКАТ → Rollback" },

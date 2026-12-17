@@ -4,7 +4,8 @@
 // читает .next/app-build-manifest.json и суммирует размеры файлов страниц.
 // Выход ≠ 0 — бюджет превышен.
 
-import { readFileSync, statSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import { join } from 'node:path';
 
 const NEXT_DIR = join(process.cwd(), '.next');
@@ -22,20 +23,27 @@ if (!existsSync(MANIFEST)) {
 }
 
 const manifest = JSON.parse(readFileSync(MANIFEST, 'utf8'));
-const sizeOf = (file) => statSync(join(NEXT_DIR, file)).size;
+const sizeOf = (file) => gzipSync(readFileSync(join(NEXT_DIR, file))).length;
 
 let failed = false;
 for (const page of PAGES) {
-  const files = manifest.pages[MANIFEST_KEYS[page] ?? page];
-  if (!files) {
+  const key = MANIFEST_KEYS[page];
+  const files = manifest.pages[key];
+  if (!files?.length || !manifest.pages['/layout']?.length) {
     console.error(`✗ ${page}: нет в app-build-manifest.json`);
     failed = true;
     continue;
   }
-  const total = files.reduce((sum, f) => sum + sizeOf(f), 0);
+  const chunks = new Set(files);
+  const segments = key.split('/').slice(0, -1);
+  while (segments.length) {
+    for (const file of manifest.pages[`${segments.join('/')}/layout`] ?? []) chunks.add(file);
+    segments.pop();
+  }
+  const total = [...chunks].filter(f => f.endsWith('.js')).reduce((sum, f) => sum + sizeOf(f), 0);
   const kb = (total / 1024).toFixed(1);
-  const ok = total <= BUDGET_BYTES;
-  console.log(`${ok ? '✓' : '✗'} ${page}: First Load JS ≈ ${kb} КБ (бюджет 120 КБ)`);
+  const ok = total > 0 && total <= BUDGET_BYTES;
+  console.log(`${ok ? '✓' : '✗'} ${page}: First Load JS (gzip) ≈ ${kb} КиБ (бюджет 120 КиБ)`);
   if (!ok) failed = true;
 }
 

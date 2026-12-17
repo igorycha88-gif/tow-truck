@@ -23,8 +23,13 @@ test('панель «Посетители по часам» рендерится
 
   // Мобильная эмуляция периодически ловит «Frame load interrupted» на редиректах
   // Grafana после логина — ретрай навигации делает тест стабильным.
+  // На телефоне Grafana виртуализирует панели ниже экрана. Открываем
+  // нужную панель прямо в дашборде и проверяем фактический ответ datasource.
+  const query = page.waitForResponse(response =>
+    response.url().includes('/api/ds/query') && response.request().method() === 'POST' &&
+    response.request().postData()?.includes('Visit') === true);
   const openDashboard = () =>
-    page.goto(`${GRAFANA}/d/evakuaciya-business-metrics`, {
+    page.goto(`${GRAFANA}/d/evakuaciya-business-metrics/business?viewPanel=8`, {
       waitUntil: 'domcontentloaded',
     });
   await openDashboard().catch(() => openDashboard());
@@ -36,7 +41,10 @@ test('панель «Посетители по часам» рендерится
   await expect(panel).toBeVisible({ timeout: 15000 });
 
   // Панель не должна показывать ошибку запроса или пустые данные при наличии визитов.
-  const panelBody = panel.first().locator('xpath=ancestor::div[contains(@class,"panel")]').first();
-  const panelText = (await panelBody.innerText().catch(() => '')) || '';
-  expect(panelText).not.toMatch(/db has no time column|no time column found/i);
+  const response = await query;
+  expect(response.ok()).toBe(true);
+  const { results } = await response.json();
+  expect(results.A.error).toBeUndefined();
+  expect(results.A.frames[0].schema.fields).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'time' })]));
+  await expect(page.getByRole('region', { name: /Посетители по часам/ })).not.toContainText(/no time column|query error/i);
 });

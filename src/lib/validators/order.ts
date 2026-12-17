@@ -22,12 +22,17 @@ export const orderSchema = z.object({
     .trim()
     .min(3, { message: 'Укажите адрес, откуда забрать автомобиль' })
     .max(200, { message: 'Слишком длинный адрес' }),
+  // Адрес «куда» необязателен: пустая строка нормализуется в undefined.
+  // ВАЖЕН ПОРЯДОК: `.optional()` стоит ПОСЛЕ `.transform()` — в zod 4 ключ
+  // объекта выводится необязательным (`addressTo?: string`), только если
+  // необязима вся цепочка; при `optional().transform()` он становится
+  // обязательным (`addressTo: string | undefined`) и ломает типы сервисов.
   addressTo: z
     .string()
     .trim()
     .max(200, { message: 'Слишком длинный адрес' })
-    .optional()
-    .transform((v) => (v ? v : undefined)),
+    .transform((v) => (v ? v : undefined))
+    .optional(),
   serviceType: z.enum(
     ['light_vehicle', 'moto', 'commercial', 'offroad', 'accident'],
     { message: 'Выберите тип услуги' },

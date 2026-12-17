@@ -1,0 +1,19 @@
+# /etc/fail2ban/jail.d/evakuaciya-sshd.local — TASK-INF-003, ADR-017.
+# Блокирует адрес после 5 неудачных попыток SSH за 10 минут на 1 час.
+# Ключи при этом работают как раньше: неудачной считается только отклонённая попытка.
+# Перед установкой: fail2ban НЕ активен на VPS (journal полон «maximum authentication
+# attempts exceeded»), парольный вход закрывается drop-in'ом 00-evakuaciya-hardening.conf.
+#
+# Разблокировка адреса: fail2ban-client set sshd unbanip <IP>
+# Просмотр:            fail2ban-client status sshd
+
+[DEFAULT]
+# Не блокировать loopback (мониторинг и локальные задания).
+ignoreip = 127.0.0.1/8 ::1
+
+[sshd]
+enabled = true
+backend = systemd
+maxretry = 5
+findtime = 10m
+bantime = 1h

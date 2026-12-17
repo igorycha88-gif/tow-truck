@@ -30,6 +30,35 @@ export type LeaveVisitParams = {
   dwellMs: number;
 };
 
+// Результат записи визита (ADR-017, TASK-BCK-003):
+//   created   — вставлена новая строка (первое событие);
+//   duplicate — повторный enter с уже записанным viewId (ретрай/двойная
+//               отправка beacon). Данные первого события не отдаются.
+export type CreateVisitResult =
+  | { outcome: 'created'; visit: ClickEventSummary }
+  | { outcome: 'duplicate' };
+
+// Признак ошибки уникальности Prisma (P2002) ТОЛЬКО по Visit.viewId.
+// Проверка структурная (без instanceof): класс сгенерированного клиента
+// может существовать в нескольких копиях бандла, а тесты подставляют
+// обычные объекты. Конфликт по любому другому полю повтор НЕ подтверждает.
+export function isViewIdUniqueConflict(err: unknown): boolean {
+  const target = getUniqueConflictTarget(err);
+  return Array.isArray(target) && target.length === 1 && target[0] === 'viewId';
+}
+
+// P2002 без сведений о поле (target отсутствует): повтор подтверждается
+// отдельным чтением по viewId (см. createVisit). null — это не P2002;
+// undefined — P2002, но поле неизвестно; иначе — массив полей конфликта.
+export function getUniqueConflictTarget(err: unknown): string[] | undefined | null {
+  if (typeof err !== 'object' || err === null) return null;
+  const e = err as { code?: unknown; meta?: { target?: unknown } };
+  if (e.code !== 'P2002') return null;
+  const target = e.meta?.target;
+  if (target === undefined || target === null) return undefined;
+  return Array.isArray(target) ? target.map(String) : null;
+}
+
 export type ClickEventSummary = {
   id: string;
   createdAt: Date;
@@ -99,7 +128,9 @@ export const metricsService = {
   // Трекинг просмотра страницы (ADR-002, v2 — ADR-014): каждая навигация
   // пишется с from→to, sessionId/visitorId/viewId, UTM входа и устройством.
   // referer присылается только входным визитом сессии (ЧТЗ §2.2).
-  async createVisit(params: CreateVisitParams): Promise<ClickEventSummary> {
+  // Идемпотентность (ADR-017): уникальный Visit.viewId — арбитр параллельной
+  // записи; повторный enter не меняет данные первого события и не даёт 500.
+  async createVisit(params: CreateVisitParams): Promise<CreateVisitResult> {
     const {
       page,
       from,
@@ -149,8 +180,34 @@ export const metricsService = {
         page,
       });
 
-      return visit;
+      return { outcome: 'created', visit };
     } catch (err) {
+      // Ожидаемый повтор — не ошибка: логируем отдельно, на уровне info.
+      if (viewId && isViewIdUniqueConflict(err)) {
+        logger.info('Duplicate visit ignored', {
+          operation: 'metricsService.createVisit',
+          page,
+          withSession: Boolean(sessionId),
+          confirmedBy: 'target',
+        });
+        return { outcome: 'duplicate' };
+      }
+      // P2002 без имени поля: подтверждаем повтор чтением по viewId. Если
+      // строки нет (или чтение не удалось) — это не подтверждённый повтор.
+      if (viewId && getUniqueConflictTarget(err) === undefined) {
+        const existing = await prisma.visit
+          .findUnique({ where: { viewId }, select: { id: true } })
+          .catch(() => null);
+        if (existing) {
+          logger.info('Duplicate visit ignored', {
+            operation: 'metricsService.createVisit',
+            page,
+            withSession: Boolean(sessionId),
+            confirmedBy: 'read',
+          });
+          return { outcome: 'duplicate' };
+        }
+      }
       logger.error('Failed to create visit', {
         operation: 'metricsService.createVisit',
         error: err instanceof Error ? err.message : String(err),

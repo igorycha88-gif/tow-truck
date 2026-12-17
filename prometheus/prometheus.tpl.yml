@@ -18,3 +18,11 @@ scrape_configs:
       credentials: __MONITORING_KEY__
     static_configs:
       - targets: ['app:3000']
+    # ADR-017, TASK-INF-005: событийная метрика с явными таймстампами повторяется
+    # каждый опрос 24 ч — Prometheus отбрасывает повторы («too old» / «same timestamp»)
+    # и логирует по 2 warn за опрос. Точные времена кликов — в БД (ClickEvent).
+    # Выдача /metrics/tracking не меняется (внешний сборчик получает метрику как раньше).
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: business_phone_clicks_event
+        action: drop

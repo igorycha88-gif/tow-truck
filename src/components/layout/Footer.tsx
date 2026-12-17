@@ -21,6 +21,10 @@ const footerHubLinks = coverageHubLinks
 
 // Footer — Server Component (SEO, минимум JS). Ссылки услуг и телефон несут
 // data-service/data-page для делегированного трекинга (ClickEventsTracker).
+// prefetch={false} у списков (TASK-FRT-001): 16 сквозных ссылок подвала на
+// КАЖДОЙ странице + список Coverage главной давали 40+ prefetch-запросов в
+// секунду — nginx site_limit (10 r/s, burst 20) отвечал 429. Ссылки в HTML
+// сохраняются; навигация «Разделы» (якоря) и /politika остаются с prefetch.
 export function Footer() {
   const year = new Date().getFullYear();
 
@@ -48,7 +52,7 @@ export function Footer() {
             <ul className="space-y-1">
               {footerServiceLinks.map((page) => (
                 <li key={page.slug}>
-                  <Link href={`/${page.slug}`} data-service={page.slug} className="text-sm text-muted-foreground hover:text-foreground">
+                  <Link href={`/${page.slug}`} prefetch={false} data-service={page.slug} className="text-sm text-muted-foreground hover:text-foreground">
                     {page.h1}
                   </Link>
                 </li>
@@ -61,7 +65,7 @@ export function Footer() {
             <ul className="space-y-1">
               {footerHubLinks.map((page) => (
                 <li key={page.slug}>
-                  <Link href={`/${page.slug}`} className="text-sm text-muted-foreground hover:text-foreground">
+                  <Link href={`/${page.slug}`} prefetch={false} className="text-sm text-muted-foreground hover:text-foreground">
                     {page.h1}
                   </Link>
                 </li>

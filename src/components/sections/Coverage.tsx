@@ -3,9 +3,13 @@ import { geoDirections } from '@/config/geo';
 import { COVERAGE_TOP_LOCALITIES_PER_HUB } from '@/config/seo-links';
 
 // Блок «Районы и города, где мы работаем» (EV-T5, ADR-015): ссылки на все 10
-// гео-хабов + топ-локации. Server Component, обычные <a href> (без JS) —
-// главная → хаб (1 клик) → любая локация (2 клика). Сетка 1/2/5 колонок,
-// область нажатия ≥44px (ЧТЗ §5 НФТ).
+// гео-хабов + топ-локации. Сетка 1/2/5 колонок, область нажатия ≥44px
+// (ЧТЗ §5 НФТ).
+//
+// prefetch={false} (TASK-FRT-001): 30+ ссылок входят в зону видимости пачкой и
+// Next шлёт 40+ prefetch-запросов в секунду — nginx site_limit (10 r/s,
+// burst 20) отвечал 429 половине из них. Ссылки в HTML сохраняются (SEO),
+// переход по клику загружается обычным запросом.
 
 export function Coverage() {
   const moscowDirs = geoDirections.filter((d) => d.id.startsWith('moscow-'));
@@ -21,6 +25,7 @@ export function Coverage() {
           <li key={dir.hubSlug} className="min-w-0">
             <Link
               href={`/${dir.hubSlug}`}
+              prefetch={false}
               className="block py-2 text-sm font-medium text-foreground hover:text-accent"
             >
               {dir.hubH1}
@@ -32,6 +37,7 @@ export function Coverage() {
                   <li key={loc.slug}>
                     <Link
                       href={`/evakuator-${loc.slug}`}
+                      prefetch={false}
                       className="block py-1.5 text-sm text-muted-foreground hover:text-foreground"
                     >
                       {loc.name}
